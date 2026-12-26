@@ -1,0 +1,32 @@
+name: Build T114 solar fix
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: patch
+      - uses: actions/checkout@v4
+        with:
+          repository: meshtastic/firmware
+          ref: v2.7.26.54e0d8d
+          submodules: recursive
+          fetch-depth: 0
+          path: fw
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Patch and build
+        working-directory: fw
+        run: |
+          git apply ../patch/t114-solar-fix.patch
+          pip install platformio
+          pio run -e heltec-mesh-node-t114
+          HEX=$(ls .pio/build/heltec-mesh-node-t114/firmware*.hex | head -1)
+          python bin/uf2conv.py "$HEX" -c -f 0xADA52840 -o ../t114-solar-fix-2.7.26.uf2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: t114-solar-fix
+          path: t114-solar-fix-2.7.26.uf2
