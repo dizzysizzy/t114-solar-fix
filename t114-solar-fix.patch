@@ -1,0 +1,191 @@
+diff --git a/src/PowerFSM.cpp b/src/PowerFSM.cpp
+index b11f37cf0..47d9f04f4 100644
+--- a/src/PowerFSM.cpp
++++ b/src/PowerFSM.cpp
+@@ -68,6 +68,9 @@ static void sdsEnter()
+ static void lowBattSDSEnter()
+ {
+     LOG_POWERFSM("State: Lower batt SDS");
++#ifdef T114_SOLAR_FIX
++    solarLowBattery = true;
++#endif
+     doDeepSleep(Default::getConfiguredOrDefaultMs(config.power.sds_secs), false, true);
+ }
+ extern Power *power;
+diff --git a/variants/nrf52840/heltec_mesh_node_t114/variant.cpp b/variants/nrf52840/heltec_mesh_node_t114/variant.cpp
+index b8b0e21c5..5c6d072da 100644
+--- a/variants/nrf52840/heltec_mesh_node_t114/variant.cpp
++++ b/variants/nrf52840/heltec_mesh_node_t114/variant.cpp
+@@ -23,6 +23,128 @@
+ #include "nrf.h"
+ #include "wiring_constants.h"
+ #include "wiring_digital.h"
++#include <nrf_soc.h>
++
++/*
++ * T114 solar fix. The battery divider draws ~2.9mA when enabled, so we can't leave it on for
++ * the LPCOMP comparator. Instead we sleep on RTC2 and switch it on briefly every few minutes.
++ * This runs from initVariant(): before the RTOS, USB and SoftDevice, so no delay() in here.
++ */
++#define SOLAR_FLAG 0xA5
++
++bool solarLowBattery = false;
++
++static void setFlag(uint8_t value)
++{
++    // Direct register access faults while the SoftDevice is on, so try its API first
++    if (sd_power_gpregret_clr(1, 0xFF) != NRF_SUCCESS || sd_power_gpregret_set(1, value) != NRF_SUCCESS)
++        NRF_POWER->GPREGRET2 = value;
++}
++
++static bool usbPresent()
++{
++    return NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk;
++}
++
++static uint32_t batteryMv()
++{
++    pinMode(ADC_CTRL, OUTPUT);
++    digitalWrite(ADC_CTRL, ADC_CTRL_ENABLED);
++    delayMicroseconds(10000);
++    analogReference(AR_INTERNAL_3_0);
++    analogReadResolution(12);
++    uint32_t sum = 0;
++    for (int i = 0; i < 8; i++)
++        sum += analogRead(BATTERY_PIN);
++    digitalWrite(ADC_CTRL, !ADC_CTRL_ENABLED);
++    return (uint32_t)((sum / 8.0f) * (3000.0f / 4096.0f) * ADC_MULTIPLIER);
++}
++
++// Put the SX1262 to sleep (it idles in standby after a power-on)
++static void radioSleep()
++{
++    pinMode(SX126X_CS, OUTPUT);
++    pinMode(PIN_SPI_SCK, OUTPUT);
++    pinMode(PIN_SPI_MOSI, OUTPUT);
++    digitalWrite(PIN_SPI_SCK, LOW);
++    digitalWrite(SX126X_CS, LOW);
++    delayMicroseconds(10000);
++    const uint8_t cmd[] = {0x84, 0x04}; // SetSleep, warm start
++    for (uint8_t byte : cmd) {
++        for (int bit = 7; bit >= 0; bit--) {
++            digitalWrite(PIN_SPI_MOSI, (byte >> bit) & 1);
++            digitalWrite(PIN_SPI_SCK, HIGH);
++            delayMicroseconds(1);
++            digitalWrite(PIN_SPI_SCK, LOW);
++            delayMicroseconds(1);
++        }
++    }
++    digitalWrite(SX126X_CS, HIGH);
++}
++
++static void feedWatchdog()
++{
++    // The watchdog keeps running through a soft reset
++    for (int i = 0; i < 8; i++)
++        if (NRF_WDT->RREN & (1UL << i))
++            NRF_WDT->RR[i] = WDT_RR_RR_Reload;
++}
++
++static void lowPowerWait(uint32_t secs)
++{
++    NRF_RTC2->TASKS_STOP = 1;
++    NRF_RTC2->TASKS_CLEAR = 1;
++    NRF_RTC2->PRESCALER = 4095; // 8 ticks per second
++    NRF_RTC2->EVENTS_COMPARE[0] = 0;
++    NRF_RTC2->CC[0] = secs * 8;
++    NRF_RTC2->INTENSET = RTC_INTENSET_COMPARE0_Msk;
++    NVIC_ClearPendingIRQ(RTC2_IRQn);
++    NRF_RTC2->TASKS_START = 1;
++
++    while (!NRF_RTC2->EVENTS_COMPARE[0] && !usbPresent()) {
++        feedWatchdog();
++        __WFE(); // SEVONPEND lets the pending (but disabled) interrupt wake us
++    }
++    NRF_RTC2->TASKS_STOP = 1;
++}
++
++static void waitForCharge()
++{
++    bool flagged = NRF_POWER->GPREGRET2 == SOLAR_FLAG;
++    if (usbPresent()) {
++        if (flagged)
++            NRF_POWER->GPREGRET2 = 0;
++        return;
++    }
++    if (!flagged) {
++        // Also catches a brownout or power-on with a flat cell. Very low readings mean no battery fitted.
++        uint32_t mv = batteryMv();
++        if (mv < 2500 || mv >= SOLAR_CUTOFF_MV)
++            return;
++        NRF_POWER->GPREGRET2 = SOLAR_FLAG;
++    }
++
++    pinMode(VEXT_ENABLE, OUTPUT);
++    digitalWrite(VEXT_ENABLE, !VEXT_ON_VALUE);
++    radioSleep();
++
++    // init() has already started the 32kHz clock; wait for it to be running
++    while (!(NRF_CLOCK->LFCLKSTAT & CLOCK_LFCLKSTAT_STATE_Msk))
++        ;
++    SCB->SCR |= SCB_SCR_SEVONPEND_Msk;
++
++    int good = 0;
++    while (good < SOLAR_WAKE_COUNT && !usbPresent()) {
++        lowPowerWait(SOLAR_CHECK_SECS);
++        good = batteryMv() >= SOLAR_WAKE_MV ? good + 1 : 0;
++        ledOn(PIN_LED1); // short blink so you can see it is alive
++        delayMicroseconds(5000);
++        ledOff(PIN_LED1);
++    }
++
++    NRF_POWER->GPREGRET2 = 0;
++    NVIC_SystemReset(); // clean boot
++}
+ 
+ const uint32_t g_ADigitalPinMap[] = {
+     // P0 - pins 0 and 1 are hardwired for xtal and should never be enabled
+@@ -36,6 +158,8 @@ void initVariant()
+     // LED1
+     pinMode(PIN_LED1, OUTPUT);
+     ledOff(PIN_LED1);
++
++    waitForCharge();
+ }
+ 
+ void variant_shutdown()
+@@ -43,4 +167,9 @@ void variant_shutdown()
+     nrf_gpio_cfg_default(PIN_GPS_PPS);
+     detachInterrupt(PIN_GPS_PPS);
+     detachInterrupt(PIN_BUTTON1);
+-}
+\ No newline at end of file
++
++    if (solarLowBattery) {
++        setFlag(SOLAR_FLAG);
++        NVIC_SystemReset(); // reset so peripherals are off, then wait in initVariant()
++    }
++}
+diff --git a/variants/nrf52840/heltec_mesh_node_t114/variant.h b/variants/nrf52840/heltec_mesh_node_t114/variant.h
+index e7385c4bb..71dd74c1c 100644
+--- a/variants/nrf52840/heltec_mesh_node_t114/variant.h
++++ b/variants/nrf52840/heltec_mesh_node_t114/variant.h
+@@ -223,6 +223,18 @@ No longer populated on PCB
+ // VBAT=4.04V
+ #define BATTERY_LPCOMP_THRESHOLD NRF_LPCOMP_REF_SUPPLY_2_8
+ 
++// ---- T114 solar fix ----
++#define T114_SOLAR_FIX 1
++// Treat 3.4V as empty, so the node shuts down before the regulator gets unstable
++#define OCV_ARRAY 4190, 4050, 3990, 3890, 3800, 3720, 3630, 3530, 3480, 3440, 3400
++#define SOLAR_CUTOFF_MV 3400
++#define SOLAR_WAKE_MV 3700
++#define SOLAR_CHECK_SECS 600
++#define SOLAR_WAKE_COUNT 3
++#ifdef __cplusplus
++extern bool solarLowBattery; // set on low battery shutdown, see variant.cpp
++#endif
++
+ #ifdef __cplusplus
+ }
+ #endif
